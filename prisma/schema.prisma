@@ -1,0 +1,433 @@
+// Upnotify Phase 6 Prisma Schema
+// Multi-tenant auth, GitHub webhook ingestion, daily work scratchpad,
+// workspace EOD report schedules, and persisted daily reports/items.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum WorkspaceRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum WebhookDeliveryStatus {
+  RECEIVED
+  PROCESSING
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum ActivitySource {
+  GITHUB
+  MANUAL
+}
+
+enum ActivityType {
+  GITHUB_PUSH
+  MEETING
+  TESTING
+  DEBUGGING
+  DOCUMENTATION
+  DEPLOYMENT
+  GENERAL_WORK
+}
+
+enum ReportStatus {
+  PENDING
+  GENERATING
+  GENERATED
+  FAILED
+}
+
+enum ReportSection {
+  WORK_COMPLETED
+  FIXES_IMPROVEMENTS
+  OTHER_UPDATES
+}
+
+enum ReportTriggerSource {
+  SCHEDULED
+  MANUAL
+  REGENERATED
+}
+
+enum WhatsAppDestinationType {
+  PHONE_NUMBER
+  CLOUD_RECIPIENT
+  CHANNEL_OR_GROUP
+}
+
+enum ReportDeliveryChannel {
+  WHATSAPP
+}
+
+enum ReportDeliveryKind {
+  DAILY_REPORT
+  TEST_MESSAGE
+}
+
+enum ReportDeliveryStatus {
+  QUEUED
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  SKIPPED
+}
+
+model User {
+  id                      String                   @id @default(cuid())
+  email                   String                   @unique
+  name                    String
+  passwordHash            String
+  avatarUrl               String?
+  emailVerifiedAt         DateTime?
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  sessions                Session[]
+  memberships             WorkspaceMember[]
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+  createdActivities       Activity[]               @relation("ActivityCreatedBy")
+  generatedReports        DailyReport[]            @relation("ReportGeneratedBy")
+
+  @@map("users")
+}
+
+model Workspace {
+  id                    String                 @id @default(cuid())
+  name                  String
+  slug                  String                 @unique
+  timezone              String                 @default("UTC")
+  reportTime            String                 @default("18:00")
+  reportEnabled         Boolean                @default(true)
+  llmEnabled            Boolean                @default(false)
+  llmProvider           String?
+  llmModel              String?
+  encryptedLlmApiKey    String?
+  llmKeyLast4           String?
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  members               WorkspaceMember[]
+  activeSessions        Session[]              @relation("SessionActiveWorkspace")
+  repositoryConnections RepositoryConnection[]
+  webhookDeliveries     WebhookDelivery[]
+  activities            Activity[]
+  dailyReports          DailyReport[]
+  dailyReportItems      DailyReportItem[]
+  whatsappConnection    WhatsAppConnection?
+  whatsappDestinations  WhatsAppDestination[]
+  reportDeliveries      ReportDelivery[]
+
+  @@map("workspaces")
+}
+
+model WorkspaceMember {
+  id          String        @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        WorkspaceRole @default(MEMBER)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+  @@index([workspaceId, role])
+  @@map("workspace_members")
+}
+
+model Session {
+  id                String     @id @default(cuid())
+  userId            String
+  tokenHash         String     @unique
+  activeWorkspaceId String?
+  expiresAt         DateTime
+  lastSeenAt        DateTime   @default(now())
+  lastRotatedAt     DateTime   @default(now())
+  revokedAt         DateTime?
+  ipAddress         String?
+  userAgent         String?
+  deviceLabel       String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  user              User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeWorkspace   Workspace? @relation("SessionActiveWorkspace", fields: [activeWorkspaceId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model EmailVerificationToken {
+  id         String    @id @default(cuid())
+  userId     String
+  email      String
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id         String    @id @default(cuid())
+  userId     String
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+model RepositoryConnection {
+  id                String            @id @default(cuid())
+  workspaceId       String
+  provider          String            @default("github")
+  externalRepoId    String?
+  owner             String
+  name              String
+  fullName          String
+  defaultBranch     String            @default("main")
+  isActive          Boolean           @default(true)
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+  workspace         Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  webhookDeliveries WebhookDelivery[]
+  activities        Activity[]
+
+  @@unique([workspaceId, fullName])
+  @@index([fullName])
+  @@index([externalRepoId])
+  @@map("repository_connections")
+}
+
+model WebhookDelivery {
+  id                 String                @id @default(cuid())
+  provider           String                @default("github")
+  deliveryId         String                @unique
+  eventName          String
+  action             String?
+  signature256       String?
+  status             WebhookDeliveryStatus @default(RECEIVED)
+  workspaceId        String?
+  repositoryId       String?
+  repositoryFullName String?
+  payloadHash        String
+  headers            Json
+  payload            Json
+  errorMessage       String?
+  attempts           Int                   @default(0)
+  receivedAt         DateTime              @default(now())
+  processedAt        DateTime?
+  updatedAt          DateTime              @updatedAt
+  workspace          Workspace?            @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  repository         RepositoryConnection? @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  activities         Activity[]
+
+  @@index([workspaceId, receivedAt])
+  @@index([workspaceId, status, receivedAt])
+  @@index([status, receivedAt])
+  @@index([eventName, status])
+  @@map("webhook_deliveries")
+}
+
+model Activity {
+  id                     String                @id @default(cuid())
+  workspaceId            String
+  repositoryId           String?
+  webhookDeliveryId      String?
+  createdByUserId        String?
+  source                 ActivitySource        @default(GITHUB)
+  type                   ActivityType          @default(GITHUB_PUSH)
+  externalEventId        String?
+  repositoryFullName     String?
+  ref                    String?
+  branch                 String?
+  commitSha              String?
+  authorName             String?
+  authorEmail            String?
+  authorUsername         String?
+  commitMessage          String?
+  commitUrl              String?
+  commitTimestamp        DateTime?
+  occurredAt             DateTime              @default(now())
+  workDate               String
+  changedFiles           Json?
+  changedFileCount       Int                   @default(0)
+  additions              Int?
+  deletions              Int?
+  sourceData             Json
+  summaryTitle           String
+  summaryBody            String
+  dedupeGroupKey         String?
+  isAutoGeneratedSummary Boolean               @default(true)
+  editedAt               DateTime?
+  archivedAt             DateTime?
+  metadata               Json?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  workspace              Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository             RepositoryConnection? @relation(fields: [repositoryId], references: [id], onDelete: SetNull)
+  webhookDelivery        WebhookDelivery?      @relation(fields: [webhookDeliveryId], references: [id], onDelete: SetNull)
+  createdByUser          User?                 @relation("ActivityCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([workspaceId, externalEventId])
+  @@index([workspaceId, archivedAt, occurredAt])
+  @@index([workspaceId, workDate])
+  @@index([workspaceId, source, type])
+  @@index([repositoryId, occurredAt])
+  @@map("activities")
+}
+
+model DailyReport {
+  id                String              @id @default(cuid())
+  workspaceId       String
+  reportDate        String
+  timezone          String
+  windowStart       DateTime
+  windowEnd         DateTime
+  status            ReportStatus        @default(PENDING)
+  triggerSource      ReportTriggerSource @default(SCHEDULED)
+  generatorKind      String              @default("deterministic")
+  generationMetadata Json?
+  title              String
+  summary           String
+  markdownBody      String
+  activityCount     Int                 @default(0)
+  commitCount       Int                 @default(0)
+  manualEntryCount  Int                 @default(0)
+  generationCount   Int                 @default(1)
+  generatedByUserId String?
+  errorMessage      String?
+  generatedAt       DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  workspace         Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  generatedByUser   User?               @relation("ReportGeneratedBy", fields: [generatedByUserId], references: [id], onDelete: SetNull)
+  items             DailyReportItem[]
+  deliveries        ReportDelivery[]
+
+  @@unique([workspaceId, reportDate])
+  @@index([workspaceId, reportDate])
+  @@index([workspaceId, status])
+  @@map("daily_reports")
+}
+
+model DailyReportItem {
+  id                 String        @id @default(cuid())
+  reportId           String
+  workspaceId        String
+  section            ReportSection
+  sortOrder          Int           @default(0)
+  title              String
+  description        String
+  repositoryFullName String?
+  sourceActivityIds  Json
+  sourceCommitShas   Json?
+  sourceUrls         Json?
+  activityCount      Int           @default(1)
+  commitCount        Int           @default(0)
+  metadata           Json?
+  createdAt          DateTime      @default(now())
+  report             DailyReport   @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  workspace          Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([reportId, sortOrder])
+  @@index([workspaceId])
+  @@map("daily_report_items")
+}
+
+model WhatsAppConnection {
+  id                     String     @id @default(cuid())
+  workspaceId            String     @unique
+  provider               String     @default("meta_cloud")
+  businessAccountId      String?
+  phoneNumberId          String
+  displayPhoneNumber     String?
+  encryptedAccessToken   String
+  tokenLast4             String
+  webhookVerifyTokenHash String?
+  isEnabled              Boolean    @default(true)
+  autoDeliveryEnabled    Boolean    @default(true)
+  lastVerifiedAt         DateTime?
+  lastError              String?
+  createdAt              DateTime   @default(now())
+  updatedAt              DateTime   @updatedAt
+  workspace              Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@map("whatsapp_connections")
+}
+
+model WhatsAppDestination {
+  id               String                  @id @default(cuid())
+  workspaceId      String
+  label            String
+  destinationType  WhatsAppDestinationType @default(PHONE_NUMBER)
+  recipientValue   String
+  capabilityNotes  String?
+  isActive         Boolean                 @default(true)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+  workspace        Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  deliveries       ReportDelivery[]
+
+  @@unique([workspaceId, recipientValue])
+  @@index([workspaceId, isActive])
+  @@map("whatsapp_destinations")
+}
+
+model ReportDelivery {
+  id                 String                @id @default(cuid())
+  workspaceId        String
+  reportId           String?
+  destinationId      String?
+  channel            ReportDeliveryChannel @default(WHATSAPP)
+  kind               ReportDeliveryKind    @default(DAILY_REPORT)
+  status             ReportDeliveryStatus  @default(QUEUED)
+  idempotencyKey     String
+  recipientSnapshot  String
+  destinationLabel   String?
+  messagePreview     String
+  providerMessageId  String?               @unique
+  attempts           Int                   @default(0)
+  lastAttemptAt      DateTime?
+  sentAt             DateTime?
+  deliveredAt        DateTime?
+  readAt             DateTime?
+  failedAt           DateTime?
+  errorCode          String?
+  errorMessage       String?
+  providerResponse   Json?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  workspace          Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  report             DailyReport?          @relation(fields: [reportId], references: [id], onDelete: SetNull)
+  destination        WhatsAppDestination?  @relation(fields: [destinationId], references: [id], onDelete: SetNull)
+
+  @@unique([workspaceId, idempotencyKey])
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, status, createdAt])
+  @@index([reportId, status])
+  @@map("report_deliveries")
+}
